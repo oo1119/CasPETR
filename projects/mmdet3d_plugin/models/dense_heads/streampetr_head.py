@@ -105,6 +105,7 @@ class StreamPETRHead(AnchorFreeHead):
                  split = 0.5,
                  init_cfg=None,
                  normedlinear=False,
+                 use_caspetr=False,  # CasPETR: Camera-Aware Sparse StreamPETR
                  **kwargs):
         # NOTE here use `AnchorFreeHead` instead of `TransformerHead`,
         # since it brings inconvenience when the initialization of
@@ -188,6 +189,7 @@ class StreamPETRHead(AnchorFreeHead):
                                        dict(type='ReLU', inplace=True))
         self.num_pred = 6
         self.normedlinear = normedlinear
+        self.use_caspetr = use_caspetr
         super(StreamPETRHead, self).__init__(num_classes, in_channels, init_cfg = init_cfg)
 
         self.loss_cls = build_loss(loss_cls)
@@ -582,9 +584,17 @@ class StreamPETRHead(AnchorFreeHead):
 
         x = data['img_feats']
         B, N, C, H, W = x.shape
+
+        # Flatten all cameras
         num_tokens = N * H * W
-        memory = x.permute(0, 1, 3, 4, 2).reshape(B, num_tokens, C)
+        memory = x.permute(0, 1, 3, 4, 2).reshape(B, num_tokens, C)  # [B, N*H*W, C]
         memory = topk_gather(memory, topk_indexes)
+
+        if self.use_caspetr:
+            # CasPETR: Store spatial info for future camera selection implementation
+            spatial_shapes = (H, W)
+        else:
+            spatial_shapes = None
 
         pos_embed, cone = self.position_embeding(data, memory_center, topk_indexes, img_metas)
 
@@ -603,7 +613,18 @@ class StreamPETRHead(AnchorFreeHead):
         tgt, query_pos, reference_points, temp_memory, temp_pos, rec_ego_pose = self.temporal_alignment(query_pos, tgt, reference_points)
 
         # transformer here is a little different from PETR
-        outs_dec, _ = self.transformer(memory, tgt, query_pos, pos_embed, attn_mask, temp_memory, temp_pos)
+        if self.use_caspetr:
+            # Pass camera parameters and metadata for camera selection
+            outs_dec, _ = self.transformer(
+                memory, tgt, query_pos, pos_embed, attn_mask, temp_memory, temp_pos,
+                reference_points=reference_points,
+                camera_params=data,
+                img_metas=img_metas,
+                spatial_shapes=spatial_shapes,
+                use_caspetr=True
+            )
+        else:
+            outs_dec, _ = self.transformer(memory, tgt, query_pos, pos_embed, attn_mask, temp_memory, temp_pos)
 
         outs_dec = torch.nan_to_num(outs_dec)
         outputs_classes = []

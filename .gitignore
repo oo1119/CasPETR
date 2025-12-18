@@ -1,0 +1,44 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+*.egg
+
+# Training outputs (large files)
+work_dirs/
+*.pth
+*.log
+*.json
+
+# Data
+data/
+nuscenes/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Temporary files
+*.tmp
+*.temp
+debug_output*.txt
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# mmdetection3d (submodule or local)
+mmdetection3d/
+
+# Evaluation outputs
+evaluation_results/
+loss_values.txt
+
+# Misc
+*.zip
+*.tar.gz

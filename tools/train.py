@@ -6,6 +6,11 @@
  
 from __future__ import division
 
+# Monkey patch for networkx 2.2+ compatibility with Python 3.9+
+import fractions
+from math import gcd
+fractions.gcd = gcd
+
 import argparse
 import copy
 import mmcv

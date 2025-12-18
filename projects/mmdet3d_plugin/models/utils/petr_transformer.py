@@ -165,7 +165,7 @@ class PETRMultiheadFlashAttention(BaseModule):
             q=query,
             k=key,
             v=value,
-            key_padding_mask=None)[0]
+            key_padding_mask=key_padding_mask)[0]
 
         if self.batch_first:
             out = out.transpose(0, 1)
@@ -456,7 +456,8 @@ class PETRTemporalTransformer(BaseModule):
         self._is_init = True
 
 
-    def forward(self, memory, tgt, query_pos, pos_embed, attn_masks, temp_memory=None, temp_pos=None, mask=None, reg_branch=None):
+    def forward(self, memory, tgt, query_pos, pos_embed, attn_masks, temp_memory=None, temp_pos=None, mask=None, reg_branch=None,
+                reference_points=None, camera_params=None, img_metas=None, spatial_shapes=None, use_caspetr=False):
         """Forward function for `Transformer`.
         Args:
             x (Tensor): Input query with shape [bs, c, h, w] where
@@ -467,6 +468,10 @@ class PETRTemporalTransformer(BaseModule):
                 [num_query, c].
             pos_embed (Tensor): The positional encoding for encoder and
                 decoder, with the same shape as `x`.
+            reference_points (Tensor): 3D reference points for CasPETR camera selection.
+            camera_params (dict): Camera parameters (intrinsics, extrinsics) for CasPETR.
+            img_metas (list): Image metadata for CasPETR.
+            use_caspetr (bool): Whether to use CasPETR sparse attention.
         Returns:
             tuple[Tensor]: results of decoder containing the following tensor.
                 - out_dec: Output from decoder. If return_intermediate_dec \
@@ -479,7 +484,7 @@ class PETRTemporalTransformer(BaseModule):
         memory = memory.transpose(0, 1).contiguous()
         query_pos = query_pos.transpose(0, 1).contiguous()
         pos_embed = pos_embed.transpose(0, 1).contiguous()
-        
+
         n, bs, c = memory.shape
 
         if tgt is None:
@@ -503,6 +508,11 @@ class PETRTemporalTransformer(BaseModule):
             key_padding_mask=mask,
             attn_masks=[attn_masks, None],
             reg_branch=reg_branch,
+            reference_points=reference_points,
+            camera_params=camera_params,
+            img_metas=img_metas,
+            spatial_shapes=spatial_shapes,
+            use_caspetr=use_caspetr,
             )
         out_dec = out_dec.transpose(1, 2).contiguous()
         memory = memory.reshape(-1, bs, c).transpose(0, 1).contiguous()
@@ -642,6 +652,265 @@ class PETRTemporalDecoderLayer(BaseModule):
 
         self.use_checkpoint = with_cp
 
+        # CasPETR: Initialize camera selector for sparse attention
+        from .camera_selector import CameraSelector
+        self.camera_selector = CameraSelector(num_cameras=6)
+
+    def create_camera_mask(self, selected_cams, H, W, N=6):
+        """
+        Create attention mask for camera-aware sparse attention.
+
+        Args:
+            selected_cams: [B, N_query, 3] - Selected camera indices for each query
+            H, W: Feature map spatial dimensions
+            N: Total number of cameras (default: 6)
+
+        Returns:
+            mask: [B, N_query, N*H*W] - True=masked (ignored), False=visible (attended)
+        """
+        B, N_query, num_selected = selected_cams.shape
+        device = selected_cams.device
+
+        # Initialize mask: all cameras masked (True)
+        mask = torch.ones(B, N_query, N * H * W, dtype=torch.bool, device=device)
+
+        # Unmask selected cameras
+        for b in range(B):
+            for q in range(N_query):
+                for i in range(num_selected):
+                    cam_idx = selected_cams[b, q, i].item()
+                    start_idx = cam_idx * H * W
+                    end_idx = (cam_idx + 1) * H * W
+                    mask[b, q, start_idx:end_idx] = False  # Unmask selected camera
+
+        return mask
+
+    def grouped_batch_attention(self,
+                                  query,
+                                  key,
+                                  value,
+                                  query_pos,
+                                  key_pos,
+                                  spatial_shapes,
+                                  attn_index,
+                                  identity=None,
+                                  attn_mask=None,
+                                  key_padding_mask=None,
+                                  **kwargs):
+        """
+        Grouped Batch Attention for CasPETR.
+        Processes queries in 6 groups based on center camera to reduce FLOPs by 50%.
+        
+        Args:
+            query: [N_query, B, C] or [B, N_query, C] depending on batch_first
+            key: [6*HW, B, C] or [B, 6*HW, C] - features from all 6 cameras
+            value: same as key
+            query_pos: positional encoding for queries
+            key_pos: positional encoding for keys
+            spatial_shapes: (H, W) for feature maps
+            attn_index: index of attention module to use
+            identity: residual connection tensor
+            
+        Returns:
+            output: same shape as query
+        """
+        # Get camera selection parameters from kwargs
+        reference_points = kwargs.get('reference_points')
+        camera_params = kwargs.get('camera_params')
+        img_metas = kwargs.get('img_metas')
+        
+        if reference_points is None or camera_params is None or img_metas is None:
+            # Fallback to baseline attention if parameters missing
+            return self.attentions[attn_index](
+                query, key, value, identity,
+                query_pos=query_pos, key_pos=key_pos,
+                attn_mask=attn_mask, key_padding_mask=key_padding_mask,
+                **kwargs
+            )
+        
+        # Warm-up check: use global attention during warmup period
+        if self.camera_selector.global_step < self.camera_selector.warmup_iters:
+            return self.attentions[attn_index](
+                query, key, value, identity,
+                query_pos=query_pos, key_pos=key_pos,
+                attn_mask=attn_mask, key_padding_mask=key_padding_mask,
+                **kwargs
+            )
+        
+        # Get camera selection
+        selected_views, valid_flags = self.camera_selector(
+            reference_points, camera_params, img_metas
+        )
+        center_idx = selected_views[..., 1]  # [B, N_query]
+        
+        # Determine dimensions
+        if self.batch_first:
+            B, N_query, C = query.shape
+            query_work = query  # [B, N_query, C]
+        else:
+            N_query, B, C = query.shape
+            query_work = query.transpose(0, 1).contiguous()  # [B, N_query, C]
+        
+        # Reshape key/value to per-camera
+        H, W = spatial_shapes[0]
+        HW = H * W
+        
+        if self.batch_first:
+            # key: [B, 6*HW, C]
+            assert key.shape[1] == 6 * HW, f"Expected key shape [B, {6*HW}, C], got {key.shape}"
+            key_per_cam = key.view(B, 6, HW, C)
+            value_per_cam = value.view(B, 6, HW, C)
+            if key_pos is not None:
+                key_pos_per_cam = key_pos.view(B, 6, HW, C)
+        else:
+            # key: [6*HW, B, C]
+            assert key.shape[0] == 6 * HW, f"Expected key shape [{6*HW}, B, C], got {key.shape}"
+            key_per_cam = key.view(6, HW, B, C).permute(2, 0, 1, 3).contiguous()  # [B, 6, HW, C]
+            value_per_cam = value.view(6, HW, B, C).permute(2, 0, 1, 3).contiguous()
+            if key_pos is not None:
+                key_pos_per_cam = key_pos.view(6, HW, B, C).permute(2, 0, 1, 3).contiguous()
+        
+        # Output buffer
+        output = torch.zeros(B, N_query, C, device=query.device, dtype=query.dtype)
+        query_pos_work = query_pos.transpose(0, 1).contiguous() if query_pos is not None and not self.batch_first else query_pos
+        
+        # Process each camera group
+        for cam_id in range(6):
+            mask = (center_idx == cam_id)  # [B, N_query]
+            
+            if not mask.any():
+                continue
+            
+            # Select 3 cameras: (cam_id-1, cam_id, cam_id+1) % 6
+            left = (cam_id - 1) % 6
+            right = (cam_id + 1) % 6
+            
+            # Create sub-key/value: [B, 3*HW, C]
+            sub_key = torch.cat([
+                key_per_cam[:, left, :, :],
+                key_per_cam[:, cam_id, :, :],
+                key_per_cam[:, right, :, :]
+            ], dim=1)  # [B, 3*HW, C]
+            
+            sub_value = torch.cat([
+                value_per_cam[:, left, :, :],
+                value_per_cam[:, cam_id, :, :],
+                value_per_cam[:, right, :, :]
+            ], dim=1)
+            
+            if key_pos is not None:
+                sub_key_pos = torch.cat([
+                    key_pos_per_cam[:, left, :, :],
+                    key_pos_per_cam[:, cam_id, :, :],
+                    key_pos_per_cam[:, right, :, :]
+                ], dim=1)
+            else:
+                sub_key_pos = None
+            
+            # Process each batch separately
+            for b in range(B):
+                batch_mask = mask[b]  # [N_query]
+                n_active = batch_mask.sum().item()
+                
+                if n_active == 0:
+                    continue
+                
+                # Extract active queries
+                batch_query = query_work[b, batch_mask, :]  # [n_active, C]
+                batch_query_pos = query_pos_work[b, batch_mask, :] if query_pos_work is not None else None
+                batch_identity = identity.transpose(0, 1)[b, batch_mask, :] if identity is not None and not self.batch_first else None
+                
+                # Prepare attention inputs
+                if self.batch_first:
+                    # Attention expects batch_first format
+                    attn_query = batch_query.unsqueeze(0)  # [1, n_active, C]
+                    attn_key = sub_key[b:b+1, :, :].expand(1, -1, -1)  # [1, 3*HW, C]
+                    attn_value = sub_value[b:b+1, :, :].expand(1, -1, -1)
+                    attn_query_pos = batch_query_pos.unsqueeze(0) if batch_query_pos is not None else None
+                    attn_key_pos = sub_key_pos[b:b+1, :, :].expand(1, -1, -1) if sub_key_pos is not None else None
+                    attn_identity = batch_identity.unsqueeze(0) if batch_identity is not None else None
+                else:
+                    # Attention expects [N, B, C] format
+                    attn_query = batch_query.unsqueeze(1)  # [n_active, 1, C]
+                    attn_key = sub_key[b, :, :].unsqueeze(1).expand(-1, n_active, -1).transpose(0, 1)  # [3*HW, n_active, C]
+                    attn_value = sub_value[b, :, :].unsqueeze(1).expand(-1, n_active, -1).transpose(0, 1)
+                    attn_query_pos = batch_query_pos.unsqueeze(1) if batch_query_pos is not None else None
+                    attn_key_pos = sub_key_pos[b, :, :].unsqueeze(1).expand(-1, n_active, -1).transpose(0, 1) if sub_key_pos is not None else None
+                    attn_identity = batch_identity.unsqueeze(1) if batch_identity is not None else None
+                
+                # Call attention module
+                attn_out = self.attentions[attn_index](
+                    attn_query,
+                    attn_key,
+                    attn_value,
+                    attn_identity,
+                    query_pos=attn_query_pos,
+                    key_pos=attn_key_pos,
+                    attn_mask=None,  # No additional mask needed
+                    key_padding_mask=None,
+                    **kwargs
+                )
+                
+                # Extract result and scatter back
+                if self.batch_first:
+                    output[b, batch_mask, :] = attn_out[0]  # [n_active, C]
+                else:
+                    output[b, batch_mask, :] = attn_out[:, 0, :]  # [n_active, C]
+        
+        # Handle fallback for invalid queries (use all 6 cameras)
+        for b in range(B):
+            invalid_mask = ~valid_flags[b]  # [N_query]
+            n_invalid = invalid_mask.sum().item()
+            
+            if n_invalid == 0:
+                continue
+            
+            # Extract invalid queries
+            invalid_query = query_work[b, invalid_mask, :]  # [n_invalid, C]
+            invalid_query_pos = query_pos_work[b, invalid_mask, :] if query_pos_work is not None else None
+            invalid_identity = identity.transpose(0, 1)[b, invalid_mask, :] if identity is not None and not self.batch_first else None
+            
+            # Use full key/value (all 6 cameras)
+            if self.batch_first:
+                full_key = key[b:b+1, :, :]  # [1, 6*HW, C]
+                full_value = value[b:b+1, :, :]
+                full_key_pos = key_pos[b:b+1, :, :] if key_pos is not None else None
+                attn_query = invalid_query.unsqueeze(0)  # [1, n_invalid, C]
+                attn_query_pos = invalid_query_pos.unsqueeze(0) if invalid_query_pos is not None else None
+                attn_identity = invalid_identity.unsqueeze(0) if invalid_identity is not None else None
+            else:
+                full_key = key[:, b:b+1, :].expand(-1, n_invalid, -1)  # [6*HW, n_invalid, C]
+                full_value = value[:, b:b+1, :].expand(-1, n_invalid, -1)
+                full_key_pos = key_pos[:, b:b+1, :].expand(-1, n_invalid, -1) if key_pos is not None else None
+                attn_query = invalid_query.unsqueeze(1)  # [n_invalid, 1, C]
+                attn_query_pos = invalid_query_pos.unsqueeze(1) if invalid_query_pos is not None else None
+                attn_identity = invalid_identity.unsqueeze(1) if invalid_identity is not None else None
+            
+            # Call attention with all cameras
+            attn_out = self.attentions[attn_index](
+                attn_query,
+                full_key,
+                full_value,
+                attn_identity,
+                query_pos=attn_query_pos,
+                key_pos=full_key_pos,
+                attn_mask=None,
+                key_padding_mask=None,
+                **kwargs
+            )
+            
+            # Scatter back
+            if self.batch_first:
+                output[b, invalid_mask, :] = attn_out[0]
+            else:
+                output[b, invalid_mask, :] = attn_out[:, 0, :]
+        
+        # Convert back to original format
+        if not self.batch_first:
+            output = output.transpose(0, 1).contiguous()  # [N_query, B, C]
+        
+        return output
+
     def _forward(self,
                 query,
                 key=None,
@@ -729,16 +998,37 @@ class PETRTemporalDecoderLayer(BaseModule):
                 norm_index += 1
 
             elif layer == 'cross_attn':
-                query = self.attentions[attn_index](
-                    query,
-                    key,
-                    value,
-                    identity if self.pre_norm else None,
-                    query_pos=query_pos,
-                    key_pos=key_pos,
-                    attn_mask=attn_masks[attn_index],
-                    key_padding_mask=key_padding_mask,
-                    **kwargs)
+                # CasPETR: Camera-Aware Sparse Cross Attention
+                use_caspetr = kwargs.get('use_caspetr', False)
+                spatial_shapes = kwargs.get('spatial_shapes', None)
+                
+                if use_caspetr and spatial_shapes is not None:
+                    # Use grouped batch attention (50% FLOPs reduction)
+                    query = self.grouped_batch_attention(
+                        query=query,
+                        key=key,
+                        value=value,
+                        query_pos=query_pos,
+                        key_pos=key_pos,
+                        spatial_shapes=spatial_shapes,
+                        attn_index=attn_index,
+                        identity=identity if self.pre_norm else None,
+                        attn_mask=attn_masks[attn_index],
+                        key_padding_mask=key_padding_mask,
+                        **kwargs
+                    )
+                else:
+                    # Baseline: Use all 6 cameras
+                    query = self.attentions[attn_index](
+                        query,
+                        key,
+                        value,
+                        identity if self.pre_norm else None,
+                        query_pos=query_pos,
+                        key_pos=key_pos,
+                        attn_mask=attn_masks[attn_index],
+                        key_padding_mask=key_padding_mask,
+                        **kwargs)
                 attn_index += 1
                 identity = query
 
@@ -768,8 +1058,12 @@ class PETRTemporalDecoderLayer(BaseModule):
         """
 
         if self.use_checkpoint and self.training:
+            # Create wrapper to pass kwargs through checkpoint
+            def _forward_wrapper(*args):
+                return self._forward(*args, **kwargs)
+
             x = cp.checkpoint(
-                self._forward, 
+                _forward_wrapper,
                 query,
                 key,
                 value,
@@ -793,6 +1087,7 @@ class PETRTemporalDecoderLayer(BaseModule):
             attn_masks,
             query_key_padding_mask,
             key_padding_mask,
+            **kwargs
         )
         return x
 
